@@ -185,5 +185,51 @@ console.log('11) render smoke test in every screen state');
   }
 }
 
+console.log('12) heuristic AI (?ai=1 side) beats the random AI in a majority of matches');
+{
+  let aiWins = 0, resolved = 0;
+  const N = 5, kinds = ['dude', 'mob', 'archer', 'blot', 'eraser'];
+  for (let seed = 11; seed < 11 + N; seed++) {
+    g.setAI(true);
+    fresh();
+    S.ink = [4, 4];
+    let rng = seed;
+    const rand = () => { rng = (rng * 16807) % 2147483647; return rng / 2147483647; };
+    let steps = 0;
+    while (S.screen === 'play' && steps < 60 * 420) {
+      g.step(); steps++;
+      if (steps % 80 === 0 && rand() < 0.8) {
+        const k = kinds[Math.floor(rand() * 5)];
+        g.deploy(0, k, Math.floor(rand() * 3), 30 + rand() * 330, 200 + rand() * 440);
+      }
+    }
+    if (S.screen === 'over') { resolved++; if (S.winner === 1) aiWins++; }
+  }
+  g.setAI(false);
+  ok(resolved === N, 'all heuristic-vs-random matches resolve without crashing', resolved + '/' + N);
+  ok(aiWins >= 3, 'heuristic AI wins the majority (' + aiWins + '/' + N + ')');
+}
+
+console.log('13) AI mode init: screens render, AI acts through normal deploy rules');
+{
+  g.setAI(true);
+  try {
+    S.screen = 'title'; g.render();
+    g.startMatch(); g.render();
+    ok(S.screen === 'countdown', 'countdown still runs in AI mode');
+    g.play();
+    let minInk = S.ink[1];
+    for (let i = 0; i < 60 * 12 && S.screen === 'play'; i++) { g.step(); minInk = Math.min(minInk, S.ink[1]); }
+    g.render();
+    ok(S.deployCount[1] > 0, 'AI deploys on its own', 'deploys: ' + S.deployCount[1]);
+    ok(minInk >= 0, 'AI never spends ink it does not have', 'min ink ' + minInk);
+    S.screen = 'over'; S.winner = 1; g.render();
+    ok(true, 'AI-mode render ran without throwing in title/countdown/play/over');
+  } catch (err) {
+    ok(false, 'AI mode threw', err.stack.split('\n')[0] + ' @ ' + err.stack.split('\n')[1]);
+  }
+  g.setAI(false);
+}
+
 console.log('\n' + pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

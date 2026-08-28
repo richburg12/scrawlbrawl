@@ -23,6 +23,18 @@ const KINDS = {
 const ORDER = ['dude', 'mob', 'archer', 'blot', 'eraser'];
 const CARD_H = 76, CARD_M = 8, PIP_H = 14;
 
+// solo test mode (?ai=1): a scripted opponent drives the top (red) side
+const AI_SIDE = 1;
+const AI_TICK = 34, AI_JIT = 26;          // decision cadence ~0.55-1.0s (doubles as reaction delay)
+const AI_DERP = 0.16;                     // odds a decision tick just hesitates — keeps it beatable
+const AI_DEF_Y = 0.55;                    // enemies in the top 55% of the field demand an answer
+const AI_COUNTER = { dude: 'archer', archer: 'mob', mob: 'eraser', blot: 'mob' };
+const AI_WAVES = [['blot', 'mob'], ['dude', 'archer'], ['mob', 'archer']];
+const AI_WAVES_OT = [['blot', 'mob'], ['blot', 'mob'], ['mob', 'archer']];
+let aiOn = false;
+try { aiOn = new URLSearchParams(window.location.search).get('ai') === '1'; } catch {}
+const ai = { cool: 90, plan: null };
+
 // ---------- theme ----------
 const PL = [
   { name:'BLUE', ink:'#2447d8', soft:'rgba(36,71,216,',  hi:'#4a6bf0' },   // bottom
@@ -119,6 +131,7 @@ function startMatch() {
   S.fortHp = [FORT_HP, FORT_HP]; S.fortCd = [60, 60];
   S.timeLeft = MATCH_TICKS; S.sudden = false; S.otAnnounced = false;
   S.winner = -1; S.msg = null;
+  ai.cool = 90; ai.plan = null;
   S.screen = 'countdown'; S.count = 3; S.countT = 0;
   sfx('count');
 }
@@ -164,6 +177,55 @@ function deploy(side, kind, lane, x, y) {
   sparks(laneX(lane), spawnY(side), PL[side].ink, 8);
   sfx('deploy');
   return true;
+}
+
+// ---------- AI opponent (solo test mode, ?ai=1) ----------
+// Deploys through the same deploy() path as a human — pays full costs, never cheats.
+function aiStep() {
+  if (--ai.cool > 0) return;
+  ai.cool = AI_TICK + Math.floor(Math.random() * AI_JIT);
+  const my = AI_SIDE, foe = 1 - AI_SIDE, f = fieldBox(), fh = f.y1 - f.y0;
+  const ot = S.sudden || S.timeLeft <= OT_AT;
+  if (!S.sudden && Math.random() < (ot ? AI_DERP * 0.5 : AI_DERP)) return;   // occasional hesitation
+  const threat = [0, 0, 0], guard = [0, 0, 0], seen = [{}, {}, {}];
+  for (const u of S.units) {
+    if (u.hp <= 0) continue;
+    const close = 1 - Math.min(1, Math.max(0, (u.y - f.y0) / fh));           // 1 = at the AI castle
+    if (u.owner === foe) { threat[u.lane] += KINDS[u.kind].cost * (0.35 + close); seen[u.lane][u.kind] = (seen[u.lane][u.kind] || 0) + 1; }
+    else guard[u.lane] += KINDS[u.kind].cost * (0.35 + close);
+  }
+  // defend the hottest unanswered lane with the counter triangle
+  let dl = -1, dv = 1.5;
+  for (let l = 0; l < 3; l++) { const p = threat[l] - guard[l] * 0.8; if (p > dv) { dv = p; dl = l; } }
+  if (dl >= 0 && S.units.some(u => u.owner === foe && u.hp > 0 && u.lane === dl && u.y - f.y0 < fh * AI_DEF_Y)) {
+    let dom = 'dude', dn = 0;
+    for (const k in seen[dl]) if (seen[dl][k] > dn) { dn = seen[dl][k]; dom = k; }
+    let pick = AI_COUNTER[dom];
+    if (pick === 'eraser') {                       // eraser hits BOTH colors: only nuke real clumps, clear of my stack
+      const es = S.units.filter(u => u.owner === foe && u.hp > 0 && u.lane === dl);
+      if (es.length >= 2 && S.ink[my] >= KINDS.eraser.cost) {
+        const cx = es.reduce((s, u) => s + u.x, 0) / es.length;
+        const ty = es.reduce((s, u) => s + u.y, 0) / es.length + mdir(foe) * KINDS[es[0].kind].speed * SC * KINDS.eraser.delay;
+        const own = S.units.filter(u => u.owner === my && u.hp > 0 && Math.hypot(u.x - cx, u.y - ty) < KINDS.eraser.radius + 12).length;
+        if (own <= 1) { deploy(my, 'eraser', dl, cx, ty); return; }
+      }
+      pick = 'archer';
+    }
+    if (S.ink[my] >= KINDS[pick].cost) { deploy(my, pick, dl, laneX(dl), 0); ai.plan = null; }
+    return;                                        // else: keep saving toward the counter
+  }
+  // otherwise push the least defended lane with a saved-up wave (tank first, support behind)
+  if (!ai.plan) {
+    let pl = 0, pv = 1e9;
+    for (let l = 0; l < 3; l++) { const v = threat[l] + Math.random() * 1.5; if (v < pv) { pv = v; pl = l; } }
+    const w = (ot ? AI_WAVES_OT : AI_WAVES)[Math.floor(Math.random() * 3)];
+    ai.plan = { lane: pl, q: w.slice(), need: w.reduce((s, k) => s + KINDS[k].cost, 0) };
+  }
+  const p = ai.plan, gate = p.q.length > 1 ? Math.min(p.need, INK_MAX - 1) : KINDS[p.q[0]].cost;
+  if (S.ink[my] >= gate) {
+    deploy(my, p.q.shift(), p.lane, laneX(p.lane), 0);
+    if (!p.q.length) ai.plan = null;
+  }
 }
 
 // ---------- input ----------
@@ -250,6 +312,7 @@ function step() {
   for (const side of [0, 1]) {
     if (--S.inkT[side] <= 0) { S.inkT[side] = rate; if (S.ink[side] < INK_MAX) S.ink[side]++; }
   }
+  if (aiOn) aiStep();
 
   // eraser bombs
   for (const bmb of S.bombs) {
@@ -645,7 +708,7 @@ function drawCards() {
       ctx.font = '13px "Patrick Hand", cursive'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
       ctx.fillText('W:' + S.wins[side], x0 + total - 4, py);
       // first-match nudge
-      if (S.deployCount[side] === 0 && (S.screen === 'play' || S.screen === 'countdown') && Math.floor(S.t / 40) % 2) {
+      if (S.deployCount[side] === 0 && !(aiOn && side === AI_SIDE) && (S.screen === 'play' || S.screen === 'countdown') && Math.floor(S.t / 40) % 2) {
         ctx.fillStyle = T.ink; ctx.font = '15px "Patrick Hand", cursive'; ctx.textAlign = 'center';
         ctx.fillText('↑ drag a doodle into a lane! ↑', W / 2, y0Hint());
       }
@@ -790,6 +853,11 @@ function render() {
     drawScoreboard();
     drawCards();
     drawDrags();
+    if (aiOn) {
+      ctx.fillStyle = 'rgba(74,70,60,0.5)';
+      ctx.font = '600 12px "Patrick Hand", cursive'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('VS AI', W / 2, H / 2 + 46);
+    }
   }
 
   if (S.screen === 'countdown') {
@@ -923,6 +991,7 @@ requestAnimationFrame(tick);
 window.__g = {
   S, step, render, startMatch, deploy,
   play() { startMatch(); S.screen = 'play'; },
+  setAI(on) { aiOn = !!on; ai.cool = 60; ai.plan = null; },
   setInk(side, v) { S.ink[side] = v; },
   fort(side) { return S.fortHp[side]; },
   units() { return S.units; },
