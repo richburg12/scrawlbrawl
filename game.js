@@ -148,7 +148,7 @@ function deploy(side, kind, lane, x, y) {
   S.deployCount[side]++;
   if (K.spell) {
     const f = fieldBox();
-    S.bombs.push({ x: Math.max(f.x0 + 20, Math.min(f.x1 - 20, x)), y: Math.max(f.y0, Math.min(f.y1, y)), owner: side, t: K.delay });
+    S.bombs.push({ x: Math.max(f.x0 + 20, Math.min(f.x1 - 20, x)), y: Math.max(f.y0, Math.min(f.y1, y)), owner: side, t: K.delay, seed: Math.random() * 999 });
     sfx('deploy');
     return true;
   }
@@ -438,10 +438,10 @@ function edgeFrame(side, fn) {
 
 // doodle troop sketches. Drawn in local coords, marching direction = -y
 // (caller rotates for the top player), so your own doodles look upright to you.
-function drawSketch(kind, T, ph, atk, seed, ghost) {
+function drawSketch(kind, T, ph, atk, seed, ghost, still) {
   const bf = Math.floor(S.t / 6);
   ctx.save();
-  ctx.translate(jit(seed * 3 + bf) * 1.1, jit(seed * 7 + bf) * 1.1);
+  if (!still) ctx.translate(jit(seed * 3 + bf) * 1.1, jit(seed * 7 + bf) * 1.1);
   ctx.strokeStyle = T.ink; ctx.fillStyle = T.ink;
   ctx.lineWidth = 2.2; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
   if (ghost) ctx.globalAlpha *= 0.45;
@@ -618,7 +618,7 @@ function drawCards() {
         rrect(x, y, cw, CARD_H, 9); ctx.fill(); ctx.stroke();
         ctx.save();
         ctx.translate(x + cw / 2, y + 30);
-        drawSketch(kind, afford ? T : { ink: PENCIL, soft: 'rgba(139,133,120,' }, 0, 0, side * 50 + i);
+        drawSketch(kind, afford ? T : { ink: PENCIL, soft: 'rgba(139,133,120,' }, 0, 0, side * 50 + i, false, true);
         ctx.restore();
         ctx.fillStyle = afford ? '#4a463c' : PENCIL;
         ctx.font = '12px "Patrick Hand", cursive';
@@ -731,7 +731,7 @@ function render() {
       ctx.translate(bmb.x, bmb.y - mdir(bmb.owner) * drop);
       if (bmb.owner === 1) ctx.rotate(Math.PI);
       ctx.globalAlpha = 0.9;
-      drawSketch('eraser', T, 0, 0, bmb.t);
+      drawSketch('eraser', T, 0, 0, bmb.seed);
       ctx.restore();
     }
 
