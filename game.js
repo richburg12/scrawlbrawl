@@ -1,0 +1,930 @@
+/* SCRAWLBRAWL — real-time doodle lane battler for two players face to face.
+   Notebook-paper battlefield, blue pen vs red pen. Drag troop cards from your
+   edge into a lane; doodle armies march, clash, and siege the enemy castle.
+   Ink regenerates over time — spend it well, read their hands, counter-pick.
+   150s match, double ink in the last 30s, sudden death if castles tie. */
+(() => {
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+// ---------- tuning ----------
+const INK_MAX = 10, INK_START = 4;
+const INK_RATE = 55, OT_RATE = 27, SD_RATE = 18;   // ticks per 1 ink
+const MATCH_TICKS = 150 * 60, OT_AT = 30 * 60;     // 2.5 min, overtime last 30s
+const FORT_HP = 300, FORT_RANGE = 175, FORT_RATE = 46, PENCIL_DMG = 12, PENCIL_SPD = 4.4;
+const ARROW_SPD = 3.6;
+const KINDS = {
+  dude:   { label:'DUDE',   cost:2, hp:34,  dmg:9,  rate:42, speed:0.85, range:16,  r:9 },
+  mob:    { label:'MOB',    cost:3, hp:12,  dmg:7,  rate:26, speed:1.2,  range:13,  r:6, count:3 },
+  archer: { label:'ARCHER', cost:3, hp:20,  dmg:8,  rate:30, speed:0.8,  range:150, r:9, ranged:true },
+  blot:   { label:'BLOT',   cost:5, hp:120, dmg:30, rate:75, speed:0.5,  range:20,  r:14 },
+  eraser: { label:'ERASER', cost:4, spell:true, radius:62, dmg:30, fortDmg:15, delay:55 },
+};
+const ORDER = ['dude', 'mob', 'archer', 'blot', 'eraser'];
+const CARD_H = 76, CARD_M = 8, PIP_H = 14;
+
+// ---------- theme ----------
+const PL = [
+  { name:'BLUE', ink:'#2447d8', soft:'rgba(36,71,216,',  hi:'#4a6bf0' },   // bottom
+  { name:'RED',  ink:'#d8242b', soft:'rgba(216,36,43,',  hi:'#f04a52' },   // top
+];
+const PAPER = '#fbf8ee', PENCIL = '#8b8578';
+
+// ---------- state ----------
+let W = 0, H = 0, dpr = 1, SC = 1, bg = null, uid = 1;
+const S = {
+  screen: 'title',            // title | countdown | play | over
+  t: 0, count: 0, countT: 0, shake: 0, winner: -1,
+  timeLeft: MATCH_TICKS, sudden: false, otAnnounced: false,
+  ink: [INK_START, INK_START], inkT: [INK_RATE, INK_RATE], deployCount: [0, 0],
+  fortHp: [FORT_HP, FORT_HP], fortCd: [0, 0],
+  units: [], arrows: [], bombs: [], parts: [], decals: [],
+  msg: null, deny: [0, 0], wins: [0, 0],
+};
+try { const sv = JSON.parse(localStorage.getItem('scrawlbrawl') || '{}'); if (sv.wins) S.wins = sv.wins; } catch {}
+
+// ---------- geometry ----------
+const mdir = side => side === 0 ? -1 : 1;              // march direction in y
+const laneW = () => (W - 20) / 3;
+const laneX = i => 10 + laneW() * (i + 0.5);
+const laneOf = x => Math.max(0, Math.min(2, Math.floor((x - 10) / laneW())));
+const edgeDepth = () => CARD_M + CARD_H + 6 + PIP_H + 6;
+const fortY = side => side === 0 ? H - edgeDepth() - 22 : edgeDepth() + 22;
+const spawnY = side => fortY(side) + mdir(side) * 28;
+const fieldBox = () => ({ x0: 14, x1: W - 14, y0: fortY(1) + 26, y1: fortY(0) - 26 });
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+  SC = H / 850;
+  prerenderBg();
+}
+window.addEventListener('resize', resize);
+
+// pre-rendered notebook paper (rotationally symmetric so neither player gets "the nice side")
+function prerenderBg() {
+  bg = document.createElement('canvas');
+  bg.width = W * dpr; bg.height = H * dpr;
+  const b = bg.getContext('2d');
+  b.setTransform(dpr, 0, 0, dpr, 0, 0);
+  b.fillStyle = PAPER; b.fillRect(0, 0, W, H);
+  // faint page shading
+  const g = b.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.3, W / 2, H / 2, Math.max(W, H) * 0.75);
+  g.addColorStop(0, 'rgba(255,255,255,0)'); g.addColorStop(1, 'rgba(180,168,140,0.16)');
+  b.fillStyle = g; b.fillRect(0, 0, W, H);
+  // graph grid
+  b.strokeStyle = 'rgba(120,170,220,0.28)'; b.lineWidth = 1;
+  for (let x = 0.5; x < W; x += 26) { b.beginPath(); b.moveTo(x, 0); b.lineTo(x, H); b.stroke(); }
+  for (let y = 0.5; y < H; y += 26) { b.beginPath(); b.moveTo(0, y); b.lineTo(W, y); b.stroke(); }
+  // red margin rules, one per side (symmetric)
+  b.strokeStyle = 'rgba(230,120,120,0.45)'; b.lineWidth = 1.5;
+  b.beginPath(); b.moveTo(30, 0); b.lineTo(30, H); b.stroke();
+  b.beginPath(); b.moveTo(W - 30, 0); b.lineTo(W - 30, H); b.stroke();
+  // lane divider pencil dashes
+  b.strokeStyle = 'rgba(139,133,120,0.3)'; b.lineWidth = 1.5; b.setLineDash([7, 9]);
+  for (const i of [1, 2]) { const x = 10 + laneW() * i; b.beginPath(); b.moveTo(x, fortY(1) + 10); b.lineTo(x, fortY(0) - 10); b.stroke(); }
+  // centre fold line
+  b.strokeStyle = 'rgba(139,133,120,0.45)'; b.setLineDash([3, 6]);
+  b.beginPath(); b.moveTo(14, H / 2); b.lineTo(W - 14, H / 2); b.stroke();
+  b.setLineDash([]);
+  // coffee ring pair (rotationally symmetric)
+  const ring = (x, y, r) => {
+    b.strokeStyle = 'rgba(170,120,60,0.13)'; b.lineWidth = 7;
+    b.beginPath(); b.arc(x, y, r, 0, 7); b.stroke();
+    b.strokeStyle = 'rgba(170,120,60,0.08)'; b.lineWidth = 3;
+    b.beginPath(); b.arc(x + 3, y - 2, r + 5, 0, 7); b.stroke();
+  };
+  ring(W * 0.82, H * 0.335, 30); ring(W * 0.18, H * 0.665, 30);
+  // margin doodles (star + spiral, mirrored pair)
+  const doodle = (x, y, flip) => {
+    b.save(); b.translate(x, y); if (flip) b.rotate(Math.PI);
+    b.strokeStyle = 'rgba(139,133,120,0.4)'; b.lineWidth = 1.4;
+    b.beginPath();
+    for (let i = 0; i <= 10; i++) { const a = i * Math.PI * 4 / 5 - Math.PI / 2, r = 7; const px = Math.cos(a) * r, py = Math.sin(a) * r; i ? b.lineTo(px, py) : b.moveTo(px, py); }
+    b.stroke();
+    b.beginPath();
+    for (let a = 0; a < 12; a += 0.4) b.lineTo(Math.cos(a) * a * 0.6, 26 + Math.sin(a) * a * 0.6);
+    b.stroke();
+    b.restore();
+  };
+  doodle(W - 15, H * 0.42, false); doodle(15, H * 0.58, true);
+}
+
+// ---------- flow ----------
+function startMatch() {
+  S.units = []; S.arrows = []; S.bombs = []; S.parts = []; S.decals = [];
+  S.ink = [INK_START, INK_START]; S.inkT = [INK_RATE, INK_RATE];
+  S.fortHp = [FORT_HP, FORT_HP]; S.fortCd = [60, 60];
+  S.timeLeft = MATCH_TICKS; S.sudden = false; S.otAnnounced = false;
+  S.winner = -1; S.msg = null;
+  S.screen = 'countdown'; S.count = 3; S.countT = 0;
+  sfx('count');
+}
+function endMatch(winner) {
+  if (S.screen === 'over') return;
+  S.winner = winner;
+  S.wins[winner]++; save();
+  S.screen = 'over';
+  S.shake = 12;
+  const fy = fortY(1 - winner);
+  for (let i = 0; i < 4; i++) pow(laneX(i % 3) + (i - 1.5) * 8, fy + (i % 2 ? -18 : 14), ['POW!', 'BAM!', 'CRASH!', 'WHAM!'][i], PL[winner].ink);
+  sparks(W / 2, fy, PL[1 - winner].ink, 40);
+  sfx('win');
+}
+function endOfTime() {
+  if (S.fortHp[0] > S.fortHp[1]) endMatch(0);
+  else if (S.fortHp[1] > S.fortHp[0]) endMatch(1);
+  else { S.sudden = true; announce('SUDDEN DEATH! next castle hit wins', '#333'); sfx('sudden'); }
+}
+function save() { localStorage.setItem('scrawlbrawl', JSON.stringify({ wins: S.wins })); }
+
+// ---------- deploy ----------
+function deploy(side, kind, lane, x, y) {
+  const K = KINDS[kind];
+  if (S.ink[side] < K.cost) return false;
+  S.ink[side] -= K.cost;
+  S.deployCount[side]++;
+  if (K.spell) {
+    const f = fieldBox();
+    S.bombs.push({ x: Math.max(f.x0 + 20, Math.min(f.x1 - 20, x)), y: Math.max(f.y0, Math.min(f.y1, y)), owner: side, t: K.delay });
+    sfx('deploy');
+    return true;
+  }
+  const n = K.count || 1;
+  for (let i = 0; i < n; i++) {
+    const off = n === 1 ? ((uid % 5) - 2) * 3 : (i - (n - 1) / 2) * 13;
+    S.units.push({
+      id: uid++, owner: side, kind, lane,
+      x: laneX(lane) + off, y: spawnY(side) - mdir(side) * (n === 1 ? 0 : Math.abs(i - 1) * 8),
+      off, hp: K.hp, cd: Math.floor(K.rate / 2), atk: 0, ph: Math.random() * 6,
+    });
+  }
+  sparks(laneX(lane), spawnY(side), PL[side].ink, 8);
+  sfx('deploy');
+  return true;
+}
+
+// ---------- input ----------
+function cardRects(side) {
+  const cw = Math.min(64, (W - 24) / 5 - 8), gap = 8;
+  const total = 5 * cw + 4 * gap, x0 = (W - total) / 2;
+  return ORDER.map((kind, i) => {
+    let r = { kind, x: x0 + i * (cw + gap), y: H - CARD_M - CARD_H, w: cw, h: CARD_H };
+    if (side === 1) r = { kind, x: W - r.x - r.w, y: H - r.y - r.h, w: r.w, h: r.h };
+    return r;
+  });
+}
+const drags = new Map();     // pointerId -> {side, kind, x, y}
+canvas.addEventListener('pointerdown', e => {
+  unlock();
+  if (S.screen === 'title' || S.screen === 'over') { startMatch(); return; }
+  for (const side of [0, 1]) {
+    for (const r of cardRects(side)) {
+      if (e.clientX > r.x && e.clientX < r.x + r.w && e.clientY > r.y && e.clientY < r.y + r.h) {
+        if (S.ink[side] < KINDS[r.kind].cost) { S.deny[side] = 20; sfx('deny'); return; }
+        drags.set(e.pointerId, { side, kind: r.kind, x: e.clientX, y: e.clientY });
+        sfx('pick');
+        return;
+      }
+    }
+  }
+  e.preventDefault();
+});
+canvas.addEventListener('pointermove', e => {
+  const d = drags.get(e.pointerId);
+  if (d) { d.x = e.clientX; d.y = e.clientY; }
+  e.preventDefault();
+});
+function endTouch(e) {
+  const d = drags.get(e.pointerId);
+  if (!d) return;
+  drags.delete(e.pointerId);
+  const inField = d.side === 0 ? d.y < H - edgeDepth() : d.y > edgeDepth();
+  if (!inField) return;
+  if (S.ink[d.side] < KINDS[d.kind].cost) { S.deny[d.side] = 20; sfx('deny'); return; }
+  deploy(d.side, d.kind, laneOf(d.x), d.x, d.y);
+}
+canvas.addEventListener('pointerup', endTouch);
+canvas.addEventListener('pointercancel', endTouch);
+document.addEventListener('contextmenu', e => e.preventDefault());
+document.addEventListener('gesturestart', e => e.preventDefault());
+
+// ---------- simulation ----------
+let last = performance.now(), acc = 0;
+function tick(now) {
+  requestAnimationFrame(tick);
+  const dt = Math.min(now - last, 100); last = now;
+  acc += dt;
+  let n = 0;
+  while (acc >= 1000 / 60 && n < 3) { step(); acc -= 1000 / 60; n++; }
+  if (n === 3) acc = 0;
+  render();
+}
+function step() {
+  S.t++;
+  if (S.deny[0] > 0) S.deny[0]--;
+  if (S.deny[1] > 0) S.deny[1]--;
+  if (S.screen === 'countdown') {
+    S.countT++;
+    if (S.countT >= 45) {
+      S.countT = 0; S.count--;
+      if (S.count <= 0) { S.screen = 'play'; announce('BRAWL!', '#333'); sfx('go'); } else sfx('count');
+    }
+  }
+  if (S.msg && --S.msg.t <= 0) S.msg = null;
+  for (const q of S.parts) {
+    q.x += q.vx; q.y += q.vy; q.vx *= 0.93; q.vy *= 0.93; q.life--;
+    if (q.type === 'puff') q.size += 0.25;
+  }
+  S.parts = S.parts.filter(q => q.life > 0);
+  if (S.screen !== 'play') return;
+
+  // clock + ink
+  if (!S.sudden && --S.timeLeft <= 0) { endOfTime(); if (S.screen === 'over') return; }
+  if (!S.sudden && !S.otAnnounced && S.timeLeft <= OT_AT) {
+    S.otAnnounced = true; announce('OVERTIME! double ink!', '#b06a00'); sfx('ot');
+  }
+  const rate = S.sudden ? SD_RATE : (S.timeLeft <= OT_AT ? OT_RATE : INK_RATE);
+  for (const side of [0, 1]) {
+    if (--S.inkT[side] <= 0) { S.inkT[side] = rate; if (S.ink[side] < INK_MAX) S.ink[side]++; }
+  }
+
+  // eraser bombs
+  for (const bmb of S.bombs) {
+    if (--bmb.t > 0) continue;
+    bmb.dead = true;
+    const R = KINDS.eraser.radius;
+    S.decals.push({ x: bmb.x, y: bmb.y, r: R * 0.85, seed: uid++ });
+    if (S.decals.length > 22) S.decals.shift();
+    for (const u of S.units) {                       // erases BOTH sides' doodles
+      if (u.hp > 0 && Math.hypot(u.x - bmb.x, u.y - bmb.y) < R + 6) {
+        u.hp -= KINDS.eraser.dmg;
+        if (u.hp <= 0) killUnit(u, true);
+      }
+    }
+    const ef = 1 - bmb.owner;
+    if (Math.abs(bmb.y - fortY(ef)) < R) damageFort(ef, KINDS.eraser.fortDmg, bmb.x, bmb.owner);
+    S.shake = Math.max(S.shake, 7);
+    sparks(bmb.x, bmb.y, '#b8b2a4', 22);
+    sfx('boom');
+    if (S.screen !== 'play') return;
+  }
+  S.bombs = S.bombs.filter(b => !b.dead);
+
+  // units
+  for (const u of S.units) {
+    if (u.hp <= 0) continue;
+    const K = KINDS[u.kind];
+    if (u.cd > 0) u.cd--;
+    if (u.atk > 0) u.atk--;
+    const md = mdir(u.owner);
+    // nearest live enemy in my lane column, roughly ahead
+    let best = null, bd = 1e9;
+    for (const e of S.units) {
+      if (e.owner === u.owner || e.hp <= 0) continue;
+      if (Math.abs(e.x - u.x) > laneW() * 0.55) continue;
+      if ((e.y - u.y) * md < -14) continue;
+      const d = Math.hypot(e.x - u.x, e.y - u.y);
+      if (d < bd) { bd = d; best = e; }
+    }
+    const range = K.ranged ? K.range * SC : K.range;
+    const engaged = best && bd <= (K.ranged ? range : range + KINDS[best.kind].r);
+    const fortD = Math.abs(u.y - fortY(1 - u.owner));
+    if (engaged) {
+      if (u.cd <= 0) attack(u, best);
+    } else if (fortD <= (K.ranged ? range : K.range + 12)) {
+      if (u.cd <= 0) attackFort(u);
+    } else {
+      // queue up behind a stopped ally instead of stacking
+      let blocked = false;
+      for (const a of S.units) {
+        if (a === u || a.owner !== u.owner || a.hp <= 0 || a.lane !== u.lane) continue;
+        const gap = (a.y - u.y) * md;
+        if (gap > 0 && gap < 24 && Math.abs(a.x - u.x) < 15 && a.stopped) { blocked = true; break; }
+      }
+      if (!blocked) {
+        u.y += md * K.speed * SC;
+        u.x += (laneX(u.lane) + u.off - u.x) * 0.04;
+        u.ph += K.speed * 0.22;
+      }
+      u.stopped = blocked;
+      continue;
+    }
+    u.stopped = true;
+  }
+  S.units = S.units.filter(u => u.hp > 0);
+
+  // arrows + fort pencils
+  for (const a of S.arrows) {
+    a.x += a.vx; a.y += a.vy; a.life--;
+    if (a.life <= 0 || a.y < -20 || a.y > H + 20) { a.dead = true; continue; }
+    for (const u of S.units) {
+      if (u.owner === a.owner || u.hp <= 0) continue;
+      if (Math.hypot(u.x - a.x, u.y - a.y) < KINDS[u.kind].r + 5) {
+        u.hp -= a.dmg;
+        sparks(a.x, a.y, PL[u.owner].ink, 3);
+        sfx('tok');
+        if (u.hp <= 0) killUnit(u);
+        a.dead = true;
+        break;
+      }
+    }
+    if (a.dead || a.pencil) continue;
+    const ef = 1 - a.owner;
+    if ((a.y - fortY(ef)) * mdir(a.owner) > 0) {
+      damageFort(ef, a.dmg, a.x, a.owner);
+      a.dead = true;
+      if (S.screen !== 'play') return;
+    }
+  }
+  S.arrows = S.arrows.filter(a => !a.dead);
+
+  // fort defense: pencil turrets
+  for (const side of [0, 1]) {
+    if (S.fortCd[side] > 0) { S.fortCd[side]--; continue; }
+    let best = null, bd = 1e9;
+    for (const u of S.units) {
+      if (u.owner === side || u.hp <= 0) continue;
+      const d = Math.abs(u.y - fortY(side));
+      if (d < FORT_RANGE * SC && d < bd) { bd = d; best = u; }
+    }
+    if (best) {
+      S.fortCd[side] = FORT_RATE;
+      const sx = laneX(best.lane), sy = fortY(side);
+      const dist = Math.hypot(best.x - sx, best.y - sy);
+      const t = dist / (PENCIL_SPD * SC);
+      const tx = best.x, ty = best.y + mdir(best.owner) * KINDS[best.kind].speed * SC * t * 0.7;
+      const ang = Math.atan2(ty - sy, tx - sx);
+      S.arrows.push({ x: sx, y: sy, vx: Math.cos(ang) * PENCIL_SPD * SC, vy: Math.sin(ang) * PENCIL_SPD * SC, owner: side, dmg: PENCIL_DMG, life: 130, pencil: true });
+      sfx('pencil');
+    }
+  }
+}
+
+function attack(u, e) {
+  const K = KINDS[u.kind];
+  u.cd = K.rate; u.atk = 8;
+  if (K.ranged) {
+    const ang = Math.atan2(e.y - u.y, e.x - u.x);
+    S.arrows.push({ x: u.x, y: u.y, vx: Math.cos(ang) * ARROW_SPD * SC, vy: Math.sin(ang) * ARROW_SPD * SC, owner: u.owner, dmg: K.dmg, life: 90 });
+    sfx('arrow');
+    return;
+  }
+  e.hp -= K.dmg;
+  sparks((u.x + e.x) / 2, (u.y + e.y) / 2, PENCIL, 4);
+  sfx('tok');
+  if (e.hp <= 0) killUnit(e);
+}
+function attackFort(u) {
+  const K = KINDS[u.kind];
+  u.cd = K.rate; u.atk = 8;
+  if (K.ranged) {
+    S.arrows.push({ x: u.x, y: u.y, vx: 0, vy: mdir(u.owner) * ARROW_SPD * SC, owner: u.owner, dmg: K.dmg, life: 90 });
+    sfx('arrow');
+    return;
+  }
+  damageFort(1 - u.owner, K.dmg, u.x, u.owner);
+}
+function damageFort(side, dmg, x, attacker) {
+  if (S.screen !== 'play') return;
+  S.fortHp[side] -= dmg;
+  S.shake = Math.max(S.shake, 5);
+  sparks(x, fortY(side), PL[side].ink, 8);
+  sfx('fortHit');
+  if (S.sudden) { endMatch(attacker); return; }
+  if (S.fortHp[side] <= 0) { S.fortHp[side] = 0; endMatch(1 - side); }
+}
+function killUnit(u, erased) {
+  u.hp = -999;
+  if (erased) {
+    S.parts.push({ type: 'puff', x: u.x, y: u.y, vx: 0, vy: 0, life: 22, max: 22, size: 6, color: '#c9c2b2' });
+  } else {
+    pow(u.x, u.y, ['POW!', 'BOP!', 'OOF!', 'ZAP!'][u.id % 4], PL[1 - u.owner].ink);
+    sparks(u.x, u.y, PL[u.owner].ink, 8);
+  }
+  sfx('pop');
+}
+function sparks(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, v = 0.8 + Math.random() * 3.2;
+    S.parts.push({ type: 'tick', x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: 14 + Math.random() * 16, max: 30, size: 3 + Math.random() * 4, color, rot: Math.random() * Math.PI });
+  }
+}
+function pow(x, y, txt, color) {
+  S.parts.push({ type: 'txt', x, y, vx: 0, vy: -0.3, life: 38, max: 38, txt, color, rot: (Math.random() - 0.5) * 0.5 });
+}
+function announce(text, color) { S.msg = { text, color, t: 110 }; }
+
+// ---------- render helpers ----------
+function hash(n) { const x = Math.sin(n * 127.1) * 43758.5453; return x - Math.floor(x); }
+const jit = seed => (hash(seed) * 2 - 1);
+function rrect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function bothWays(draw, dist) {
+  ctx.save(); ctx.translate(W / 2, H / 2 + dist); draw(); ctx.restore();
+  ctx.save(); ctx.translate(W / 2, H / 2 - dist); ctx.rotate(Math.PI); draw(); ctx.restore();
+}
+function edgeFrame(side, fn) {
+  ctx.save();
+  if (side === 1) { ctx.translate(W / 2, H / 2); ctx.rotate(Math.PI); ctx.translate(-W / 2, -H / 2); }
+  fn();
+  ctx.restore();
+}
+
+// doodle troop sketches. Drawn in local coords, marching direction = -y
+// (caller rotates for the top player), so your own doodles look upright to you.
+function drawSketch(kind, T, ph, atk, seed, ghost) {
+  const bf = Math.floor(S.t / 6);
+  ctx.save();
+  ctx.translate(jit(seed * 3 + bf) * 1.1, jit(seed * 7 + bf) * 1.1);
+  ctx.strokeStyle = T.ink; ctx.fillStyle = T.ink;
+  ctx.lineWidth = 2.2; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  if (ghost) ctx.globalAlpha *= 0.45;
+  const sw = Math.sin(ph);
+  if (kind === 'dude' || kind === 'archer' || kind === 'mob') {
+    const s = kind === 'mob' ? 0.62 : 1;
+    ctx.scale(s, s);
+    ctx.beginPath(); ctx.arc(0, -9, 4.2, 0, 7); ctx.stroke();             // head
+    ctx.beginPath(); ctx.moveTo(0, -5); ctx.lineTo(0, 4); ctx.stroke();   // body
+    ctx.beginPath(); ctx.moveTo(0, 4); ctx.lineTo(-3.5 + sw * 2.5, 11);  // legs
+    ctx.moveTo(0, 4); ctx.lineTo(3.5 - sw * 2.5, 11); ctx.stroke();
+    if (kind === 'archer') {
+      ctx.beginPath(); ctx.moveTo(0, -2); ctx.lineTo(5, -5); ctx.stroke();           // bow arm
+      // bow held out front-right, bulging up-right, string as the chord
+      ctx.beginPath(); ctx.arc(8, -6, 6.5, -Math.PI * 0.75, Math.PI * 0.25, false); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(3.4, -10.6); ctx.lineTo(12.6, -1.4); ctx.stroke();
+      const draw = atk > 4 ? 2 : 0;                                                  // nocked arrow
+      ctx.beginPath(); ctx.moveTo(4.5 + draw, -2.5 - draw * 0); ctx.lineTo(12, -10); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(12, -10); ctx.lineTo(8.6, -9.4); ctx.moveTo(12, -10); ctx.lineTo(11.4, -6.6); ctx.stroke();
+    } else {
+      const lift = atk > 0 ? (atk / 8) * 0.9 : 0;
+      ctx.beginPath(); ctx.moveTo(0, -2); ctx.lineTo(-5, 1); ctx.stroke();           // off arm
+      ctx.save();
+      ctx.translate(0, -2); ctx.rotate(-0.5 - lift);
+      ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(6, -1); ctx.stroke();            // sword arm
+      ctx.lineWidth = 2.6;
+      ctx.beginPath(); ctx.moveTo(6, -1); ctx.lineTo(12, -6); ctx.stroke();          // sword
+      ctx.beginPath(); ctx.moveTo(6.5, -4.5); ctx.lineTo(9.5, -0.5); ctx.stroke();   // guard
+      ctx.restore();
+    }
+  } else if (kind === 'blot') {
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();                                                     // scribbly blob body
+    for (let i = 0; i <= 9; i++) {
+      const a = (i / 9) * Math.PI * 2, r = 13 * (1 + jit(seed + i) * 0.16);
+      const px = Math.cos(a) * r, py = Math.sin(a) * r * 0.92;
+      i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+    }
+    ctx.closePath();
+    ctx.save(); ctx.globalAlpha *= 0.18; ctx.fill(); ctx.restore();
+    ctx.stroke();
+    ctx.save(); ctx.globalAlpha *= 0.25;                                 // inner scribble
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    for (let i = 0; i < 7; i++) ctx.lineTo(jit(seed * 11 + i) * 8, jit(seed * 13 + i) * 7);
+    ctx.stroke(); ctx.restore();
+    const fists = atk > 0 ? 4 : 0;
+    ctx.beginPath(); ctx.moveTo(-12, 2); ctx.lineTo(-17, -4 - fists + sw); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(12, 2); ctx.lineTo(17, -4 - fists - sw); ctx.stroke();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(-4.5, -4, 3.2, 0, 7); ctx.arc(4.5, -4, 3.2, 0, 7); ctx.fill();
+    ctx.fillStyle = T.ink;
+    ctx.beginPath(); ctx.arc(-4, -3.4, 1.4, 0, 7); ctx.arc(5, -3.4, 1.4, 0, 7); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(-8, -9); ctx.lineTo(-2, -6.5);           // angry brows
+    ctx.moveTo(8, -9); ctx.lineTo(2, -6.5); ctx.stroke();
+  } else if (kind === 'eraser') {
+    ctx.save(); ctx.rotate(-0.22);
+    ctx.fillStyle = '#f3f0e6'; ctx.strokeStyle = '#9b9488'; ctx.lineWidth = 1.8;
+    rrect(-13, -8, 26, 16, 3); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#efa0b4';
+    rrect(-13, -8, 10, 16, 3); ctx.fill();
+    ctx.strokeStyle = '#9b9488';
+    rrect(-13, -8, 26, 16, 3); ctx.stroke();
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function drawUnit(u) {
+  const T = PL[u.owner], K = KINDS[u.kind];
+  ctx.save();
+  ctx.translate(u.x, u.y);
+  if (u.owner === 1) ctx.rotate(Math.PI);
+  drawSketch(u.kind, T, u.ph, u.atk, u.id);
+  ctx.restore();
+  if (u.hp < K.hp) {                                  // pencil hp bar (readable both ways)
+    const w = K.r * 2 + 6, f = Math.max(0, u.hp / K.hp);
+    const y = u.y + (u.owner === 0 ? K.r + 8 : -K.r - 8);
+    ctx.fillStyle = 'rgba(139,133,120,0.35)';
+    ctx.fillRect(u.x - w / 2, y, w, 2.5);
+    ctx.fillStyle = T.ink;
+    ctx.fillRect(u.x - w / 2, y, w * f, 2.5);
+  }
+}
+
+function drawFort(side) {
+  const T = PL[side], fy = fortY(side), hp = S.fortHp[side];
+  const bf = Math.floor(S.t / 8);
+  const fieldEdge = fy + mdir(side) * 8;   // field-facing edge of the wall
+  ctx.save();
+  ctx.translate(jit(side * 99 + bf) * 0.7, jit(side * 77 + bf) * 0.7);
+  ctx.strokeStyle = T.ink; ctx.lineWidth = 2.4; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.fillStyle = T.soft + '0.06)';
+  // wall
+  ctx.beginPath(); ctx.rect(16, fy - 8, W - 32, 16); ctx.fill(); ctx.stroke();
+  // crenellation teeth toward the field
+  ctx.beginPath();
+  for (let x = 26; x < W - 26; x += 24) ctx.rect(x, Math.min(fieldEdge, fieldEdge + mdir(side) * 6), 10, 6);
+  ctx.stroke();
+  // three lane towers with flags
+  for (let i = 0; i < 3; i++) {
+    const tx = laneX(i);
+    ctx.fillStyle = PAPER;
+    ctx.beginPath(); ctx.rect(tx - 14, fy - 15, 28, 30); ctx.fill(); ctx.stroke();
+    // flag pole toward the field
+    const py = fy + mdir(side) * 15, tipY = py + mdir(side) * 14;
+    ctx.beginPath(); ctx.moveTo(tx, py); ctx.lineTo(tx, tipY); ctx.stroke();
+    const wave = Math.sin(S.t * 0.08 + i) * 2;
+    ctx.beginPath(); ctx.moveTo(tx, tipY); ctx.lineTo(tx + 12 + wave, tipY + mdir(side) * 4); ctx.lineTo(tx, tipY + mdir(side) * 8); ctx.closePath();
+    ctx.fillStyle = T.ink; ctx.fill();
+    // window
+    ctx.strokeStyle = T.ink;
+    ctx.beginPath(); ctx.arc(tx, fy, 3.5, 0, 7); ctx.stroke();
+  }
+  // damage scribbles
+  if (hp < FORT_HP * 0.67) fortCracks(side, 1);
+  if (hp < FORT_HP * 0.34) fortCracks(side, 2);
+  ctx.restore();
+}
+function fortCracks(side, n) {
+  const fy = fortY(side);
+  ctx.strokeStyle = 'rgba(60,55,45,0.55)'; ctx.lineWidth = 1.6;
+  for (let k = 0; k < n * 2; k++) {
+    const sx = W * (0.15 + hash(side * 31 + k * 7) * 0.7);
+    ctx.beginPath(); ctx.moveTo(sx, fy - 8);
+    let x = sx, y = fy - 8;
+    for (let s = 0; s < 4; s++) { x += jit(side * 13 + k * 5 + s) * 7; y += 4.5; ctx.lineTo(x, y); }
+    ctx.stroke();
+  }
+}
+
+function drawScoreboard() {
+  bothWays(() => {
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    const bar = (cx, side) => {
+      const f = Math.max(0, S.fortHp[side] / FORT_HP);
+      ctx.strokeStyle = PL[side].ink; ctx.lineWidth = 1.6;
+      rrect(cx - 36, -6, 72, 10, 4); ctx.stroke();
+      ctx.fillStyle = PL[side].soft + '0.85)';
+      if (f > 0) { rrect(cx - 34, -4, 68 * f, 6, 2.5); ctx.fill(); }
+      ctx.fillStyle = PL[side].ink;
+      ctx.font = '12px "Patrick Hand", cursive';
+      ctx.fillText(Math.max(0, Math.ceil(S.fortHp[side])), cx, 14);
+    };
+    bar(-78, 0); bar(78, 1);
+    ctx.fillStyle = S.sudden ? '#c02020' : '#4a463c';
+    ctx.font = '600 17px "Patrick Hand", cursive';
+    if (S.sudden) ctx.fillText('SUDDEN DEATH', 0, 0);
+    else {
+      const secs = Math.max(0, Math.ceil(S.timeLeft / 60));
+      ctx.fillText(Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2, '0'), 0, -1);
+      if (S.timeLeft <= OT_AT && Math.floor(S.t / 20) % 2) {
+        ctx.fillStyle = '#b06a00'; ctx.font = '11px "Patrick Hand", cursive';
+        ctx.fillText('×2 ink', 0, 12);
+      }
+    }
+  }, 20);
+}
+
+function drawCards() {
+  for (const side of [0, 1]) {
+    edgeFrame(side, () => {
+      const cw = Math.min(64, (W - 24) / 5 - 8), gap = 8;
+      const total = 5 * cw + 4 * gap, x0 = (W - total) / 2;
+      const T = PL[side];
+      ORDER.forEach((kind, i) => {
+        const K = KINDS[kind];
+        const x = x0 + i * (cw + gap), y = H - CARD_M - CARD_H;
+        const afford = S.ink[side] >= K.cost;
+        ctx.save();
+        if (!afford) ctx.globalAlpha = 0.42;
+        ctx.fillStyle = '#fffdf6';
+        ctx.strokeStyle = afford ? T.ink : PENCIL; ctx.lineWidth = 2;
+        rrect(x, y, cw, CARD_H, 9); ctx.fill(); ctx.stroke();
+        ctx.save();
+        ctx.translate(x + cw / 2, y + 30);
+        drawSketch(kind, afford ? T : { ink: PENCIL, soft: 'rgba(139,133,120,' }, 0, 0, side * 50 + i);
+        ctx.restore();
+        ctx.fillStyle = afford ? '#4a463c' : PENCIL;
+        ctx.font = '12px "Patrick Hand", cursive';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(K.label, x + cw / 2, y + CARD_H - 12);
+        // ink cost blob
+        ctx.fillStyle = afford ? T.ink : PENCIL;
+        ctx.beginPath(); ctx.arc(x + cw - 10, y + 10, 8, 0, 7); ctx.fill();
+        ctx.fillStyle = '#fff'; ctx.font = '600 12px "Patrick Hand", cursive';
+        ctx.fillText(K.cost, x + cw - 10, y + 10.5);
+        ctx.restore();
+      });
+      // ink pips
+      const py = H - CARD_M - CARD_H - 6 - PIP_H / 2;
+      const deny = S.deny[side] > 0 && Math.floor(S.t / 3) % 2;
+      for (let i = 0; i < INK_MAX; i++) {
+        const px = x0 + 8 + i * 15;
+        ctx.strokeStyle = deny ? '#c02020' : T.soft + '0.55)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.arc(px, py, 4.6, 0, 7); ctx.stroke();
+        if (i < S.ink[side]) { ctx.fillStyle = T.ink; ctx.beginPath(); ctx.arc(px, py, 3.1, 0, 7); ctx.fill(); }
+      }
+      ctx.fillStyle = 'rgba(74,70,60,0.65)';
+      ctx.font = '13px "Patrick Hand", cursive'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+      ctx.fillText('W:' + S.wins[side], x0 + total - 4, py);
+      // first-match nudge
+      if (S.deployCount[side] === 0 && (S.screen === 'play' || S.screen === 'countdown') && Math.floor(S.t / 40) % 2) {
+        ctx.fillStyle = T.ink; ctx.font = '15px "Patrick Hand", cursive'; ctx.textAlign = 'center';
+        ctx.fillText('↑ drag a doodle into a lane! ↑', W / 2, y0Hint());
+      }
+    });
+  }
+  function y0Hint() { return H - edgeDepth() - 14; }
+}
+
+function drawDrags() {
+  for (const d of drags.values()) {
+    const T = PL[d.side], K = KINDS[d.kind];
+    const inField = d.side === 0 ? d.y < H - edgeDepth() : d.y > edgeDepth();
+    if (K.spell) {
+      const f = fieldBox();
+      const bx = Math.max(f.x0 + 20, Math.min(f.x1 - 20, d.x));
+      const by = Math.max(f.y0, Math.min(f.y1, d.y));
+      ctx.strokeStyle = T.soft + (inField ? '0.8)' : '0.3)');
+      ctx.lineWidth = 2; ctx.setLineDash([6, 6]);
+      ctx.beginPath(); ctx.arc(bx, by, K.radius, 0, 7); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.save(); ctx.translate(bx, by); if (d.side === 1) ctx.rotate(Math.PI);
+      ctx.globalAlpha = 0.8; drawSketch('eraser', T, 0, 0, 5);
+      ctx.restore();
+      continue;
+    }
+    const lane = laneOf(d.x);
+    if (inField) {
+      ctx.fillStyle = T.soft + '0.07)';
+      ctx.fillRect(10 + lane * laneW(), fortY(1) + 12, laneW(), fortY(0) - fortY(1) - 24);
+    }
+    const gx = laneX(lane), gy = spawnY(d.side);
+    ctx.save();
+    ctx.translate(gx, gy); if (d.side === 1) ctx.rotate(Math.PI);
+    ctx.globalAlpha = inField ? 0.9 : 0.35;
+    drawSketch(d.kind, T, 0, 0, 9, true);
+    if (K.count) { ctx.translate(-14, 6); drawSketch(d.kind, T, 2, 0, 10, true); ctx.translate(28, 0); drawSketch(d.kind, T, 4, 0, 11, true); }
+    ctx.restore();
+  }
+}
+
+// ---------- render ----------
+function render() {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  let shx = 0, shy = 0;
+  if (S.shake > 0) { S.shake *= 0.88; shx = (Math.random() - 0.5) * S.shake; shy = (Math.random() - 0.5) * S.shake; if (S.shake < 0.3) S.shake = 0; }
+  ctx.drawImage(bg, 0, 0, W, H);
+  ctx.save();
+  ctx.translate(shx, shy);
+
+  // eraser smudge decals
+  for (const dc of S.decals) {
+    const g = ctx.createRadialGradient(dc.x, dc.y, 2, dc.x, dc.y, dc.r);
+    g.addColorStop(0, 'rgba(251,248,238,0.95)'); g.addColorStop(0.75, 'rgba(248,244,232,0.7)'); g.addColorStop(1, 'rgba(248,244,232,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(dc.x, dc.y, dc.r, 0, 7); ctx.fill();
+    ctx.strokeStyle = 'rgba(150,143,128,0.13)'; ctx.lineWidth = 3;
+    for (let k = 0; k < 3; k++) {
+      ctx.beginPath();
+      ctx.arc(dc.x + jit(dc.seed + k) * 8, dc.y + jit(dc.seed + k + 9) * 8, dc.r * (0.35 + k * 0.18), 0.4 + k, 2.6 + k);
+      ctx.stroke();
+    }
+  }
+
+  if (S.screen !== 'title') {
+    // spawn row hints
+    for (const side of [0, 1]) {
+      ctx.strokeStyle = PL[side].soft + '0.2)'; ctx.lineWidth = 1.5; ctx.setLineDash([4, 7]);
+      ctx.beginPath(); ctx.moveTo(20, spawnY(side)); ctx.lineTo(W - 20, spawnY(side)); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    drawFort(0); drawFort(1);
+
+    // bombs: telegraph + falling eraser
+    for (const bmb of S.bombs) {
+      const K = KINDS.eraser, T = PL[bmb.owner];
+      const k = 1 - bmb.t / K.delay;
+      ctx.strokeStyle = T.soft + (0.35 + 0.4 * k) + ')';
+      ctx.lineWidth = 2 + k * 1.5; ctx.setLineDash([6, 6]);
+      ctx.beginPath(); ctx.arc(bmb.x, bmb.y, K.radius * (1.15 - 0.15 * k), 0, 7); ctx.stroke();
+      ctx.setLineDash([]);
+      const drop = (1 - k) * 90;                       // slides in from the thrower's side
+      ctx.save();
+      ctx.translate(bmb.x, bmb.y - mdir(bmb.owner) * drop);
+      if (bmb.owner === 1) ctx.rotate(Math.PI);
+      ctx.globalAlpha = 0.9;
+      drawSketch('eraser', T, 0, 0, bmb.t);
+      ctx.restore();
+    }
+
+    for (const u of S.units) drawUnit(u);
+
+    // arrows + pencils
+    for (const a of S.arrows) {
+      const ang = Math.atan2(a.vy, a.vx);
+      ctx.save();
+      ctx.translate(a.x, a.y); ctx.rotate(ang);
+      if (a.pencil) {
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = '#e8a33c'; ctx.lineWidth = 4;
+        ctx.beginPath(); ctx.moveTo(-8, 0); ctx.lineTo(5, 0); ctx.stroke();
+        ctx.strokeStyle = '#efa0b4'; ctx.lineWidth = 4;
+        ctx.beginPath(); ctx.moveTo(-11, 0); ctx.lineTo(-8, 0); ctx.stroke();
+        ctx.strokeStyle = '#4a463c'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(5, 0); ctx.lineTo(10, 0); ctx.stroke();
+      } else {
+        ctx.strokeStyle = PL[a.owner].ink; ctx.lineWidth = 2; ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(-9, 0); ctx.lineTo(4, 0); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(4, 0); ctx.lineTo(0, -3); ctx.moveTo(4, 0); ctx.lineTo(0, 3); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(-9, -2.5); ctx.lineTo(-6, 0); ctx.lineTo(-9, 2.5); ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  // particles
+  for (const q of S.parts) {
+    const a = Math.min(1, q.life / (q.max ? q.max * 0.55 : 12));
+    ctx.globalAlpha = a;
+    if (q.type === 'txt') {
+      const grow = Math.min(1, (q.max - q.life) / 6);
+      ctx.save();
+      ctx.translate(q.x, q.y); ctx.rotate(q.rot); ctx.scale(grow, grow);
+      ctx.font = '700 21px Caveat, cursive'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.strokeStyle = PAPER; ctx.lineWidth = 4; ctx.strokeText(q.txt, 0, 0);
+      ctx.fillStyle = q.color; ctx.fillText(q.txt, 0, 0);
+      ctx.restore();
+    } else if (q.type === 'puff') {
+      ctx.fillStyle = q.color;
+      ctx.beginPath(); ctx.arc(q.x, q.y, q.size, 0, 7); ctx.fill();
+    } else {
+      ctx.save();
+      ctx.translate(q.x, q.y); ctx.rotate(q.rot);
+      ctx.strokeStyle = q.color; ctx.lineWidth = 1.8; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(-q.size / 2, 0); ctx.lineTo(q.size / 2, 0); ctx.stroke();
+      ctx.restore();
+    }
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  if (S.screen === 'play' || S.screen === 'countdown') {
+    drawScoreboard();
+    drawCards();
+    drawDrags();
+  }
+
+  if (S.screen === 'countdown') {
+    bothWays(() => {
+      ctx.font = '700 54px Caveat, cursive'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#4a463c';
+      ctx.fillText(String(S.count), 0, 0);
+    }, Math.min(H * 0.16, 150));
+  }
+  if (S.msg) {
+    bothWays(() => {
+      ctx.font = '600 20px "Patrick Hand", cursive'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.globalAlpha = Math.min(1, S.msg.t / 20);
+      ctx.strokeStyle = PAPER; ctx.lineWidth = 5; ctx.strokeText(S.msg.text, 0, 0);
+      ctx.fillStyle = S.msg.color; ctx.fillText(S.msg.text, 0, 0);
+      ctx.globalAlpha = 1;
+    }, Math.min(H * 0.11, 105));
+  }
+  if (S.screen === 'title') drawTitle();
+  if (S.screen === 'over') drawOver();
+}
+
+function drawTitle() {
+  // demo skirmish doodles at centre
+  ctx.save();
+  ctx.translate(W / 2, H / 2);
+  ctx.save(); ctx.translate(-34, 26); drawSketch('dude', PL[0], 2, 6, 1); ctx.restore();
+  ctx.save(); ctx.translate(34, -26); ctx.rotate(Math.PI); drawSketch('dude', PL[1], 4, 6, 2); ctx.restore();
+  ctx.font = '700 22px Caveat, cursive'; ctx.textAlign = 'center';
+  ctx.fillStyle = '#e8a33c';
+  ctx.save(); ctx.rotate(-0.2); ctx.fillText('CLASH!', 2, 4); ctx.restore();
+  ctx.restore();
+  bothWays(() => {
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.font = '700 52px Caveat, cursive';
+    ctx.textAlign = 'right'; ctx.fillStyle = PL[0].ink; ctx.fillText('SCRAWL', 4, 0);
+    ctx.textAlign = 'left'; ctx.fillStyle = PL[1].ink; ctx.fillText('BRAWL', 12, 0);
+    ctx.textAlign = 'center';
+    ctx.font = '16px "Patrick Hand", cursive'; ctx.fillStyle = '#6b6558';
+    ctx.fillText('drag doodle troops into a lane', 0, 38);
+    ctx.fillText('smash the enemy castle · 150 seconds', 0, 60);
+    if (Math.floor(S.t / 30) % 2) {
+      ctx.fillStyle = '#4a463c'; ctx.font = '600 18px "Patrick Hand", cursive';
+      ctx.fillText('TAP TO SCRIBBLE', 0, 94);
+    }
+  }, Math.min(H * 0.21, 200));
+}
+function drawOver() {
+  const T = PL[S.winner];
+  bothWays(() => {
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    // doodle crown
+    ctx.save();
+    ctx.translate(0, -46); ctx.strokeStyle = '#d8a018'; ctx.fillStyle = 'rgba(232,190,60,0.35)'; ctx.lineWidth = 2.5; ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-20, 8); ctx.lineTo(-22, -8); ctx.lineTo(-11, 0); ctx.lineTo(0, -12); ctx.lineTo(11, 0); ctx.lineTo(22, -8); ctx.lineTo(20, 8); ctx.closePath();
+    ctx.fill(); ctx.stroke();
+    ctx.restore();
+    ctx.font = '700 44px Caveat, cursive';
+    ctx.fillStyle = T.ink; ctx.fillText(T.name + ' WINS!', 0, 0);
+    ctx.font = '16px "Patrick Hand", cursive'; ctx.fillStyle = '#6b6558';
+    ctx.fillText('castles: ' + Math.max(0, S.fortHp[0]) + ' — ' + Math.max(0, S.fortHp[1]), 0, 34);
+    ctx.fillText('wins: ' + S.wins[0] + ' — ' + S.wins[1], 0, 56);
+    if (Math.floor(S.t / 30) % 2) {
+      ctx.fillStyle = '#4a463c'; ctx.font = '600 18px "Patrick Hand", cursive';
+      ctx.fillText('TAP FOR REMATCH', 0, 90);
+    }
+  }, Math.min(H * 0.18, 170));
+}
+
+// ---------- audio: pencil-and-paper foley, no chiptune ----------
+let actx = null, noiseBuf = null;
+function unlock() {
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state === 'suspended') actx.resume();
+    if (actx && !noiseBuf) {
+      noiseBuf = actx.createBuffer(1, actx.sampleRate, actx.sampleRate);
+      const d = noiseBuf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    }
+  } catch {}
+}
+function scratch(dur, freq, q, vol, t0) {
+  if (!actx || !noiseBuf) return;
+  const src = actx.createBufferSource(); src.buffer = noiseBuf;
+  src.loop = true; src.playbackRate.value = 0.7 + Math.random() * 0.6;
+  const f = actx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = freq; f.Q.value = q;
+  const g = actx.createGain();
+  const t = actx.currentTime + (t0 || 0);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(vol, t + 0.015);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  src.connect(f).connect(g).connect(actx.destination);
+  src.start(t); src.stop(t + dur + 0.03);
+}
+function blip(f0, f1, t0, dur, vol, type) {
+  if (!actx) return;
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.type = type || 'triangle';
+  const t = actx.currentTime + t0;
+  o.frequency.setValueAtTime(f0, t);
+  o.frequency.exponentialRampToValueAtTime(Math.max(f1, 1), t + dur);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(vol, t + 0.01);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g).connect(actx.destination);
+  o.start(t); o.stop(t + dur + 0.02);
+}
+function sfx(kind) {
+  if (kind === 'deploy') { scratch(0.13, 2000, 1.2, 0.14); scratch(0.09, 3200, 1.5, 0.08, 0.06); }
+  else if (kind === 'pick') scratch(0.05, 2600, 2, 0.06);
+  else if (kind === 'tok') blip(300 + Math.random() * 60, 160, 0, 0.05, 0.07);
+  else if (kind === 'pop') { blip(480, 90, 0, 0.09, 0.1, 'square'); scratch(0.05, 4000, 1, 0.05); }
+  else if (kind === 'arrow') scratch(0.06, 5200, 2.5, 0.06);
+  else if (kind === 'pencil') { scratch(0.05, 4600, 2.5, 0.05); blip(700, 500, 0, 0.04, 0.03); }
+  else if (kind === 'fortHit') { blip(150, 55, 0, 0.16, 0.16); scratch(0.14, 900, 1, 0.1); }
+  else if (kind === 'boom') { blip(120, 40, 0, 0.3, 0.15); scratch(0.28, 700, 0.8, 0.16); scratch(0.2, 1600, 1, 0.1, 0.1); }
+  else if (kind === 'deny') blip(220, 140, 0, 0.1, 0.08, 'square');
+  else if (kind === 'count') blip(520, 520, 0, 0.07, 0.08);
+  else if (kind === 'go') { blip(520, 1040, 0, 0.14, 0.11); scratch(0.12, 2400, 1.2, 0.1); }
+  else if (kind === 'ot') { blip(660, 880, 0, 0.1, 0.1); blip(880, 1100, 0.1, 0.12, 0.1); }
+  else if (kind === 'sudden') { blip(200, 90, 0, 0.25, 0.14, 'sawtooth'); blip(200, 90, 0.25, 0.25, 0.14, 'sawtooth'); }
+  else if (kind === 'win') { [523, 659, 784, 1047].forEach((f, i) => blip(f, f, i * 0.11, 0.14, 0.11)); scratch(0.4, 3000, 0.8, 0.06, 0.44); }
+}
+
+resize();
+requestAnimationFrame(tick);
+
+// test hooks
+window.__g = {
+  S, step, render, startMatch, deploy,
+  play() { startMatch(); S.screen = 'play'; },
+  setInk(side, v) { S.ink[side] = v; },
+  fort(side) { return S.fortHp[side]; },
+  units() { return S.units; },
+};
+})();
