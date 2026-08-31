@@ -886,48 +886,64 @@ function render() {
 }
 
 function drawTitle() {
-  // explainer title: one full copy per player, each upright from their own
-  // edge, in their own ink colour. k squeezes the layout on short screens.
-  const k = Math.min(1, (H / 2 - 34) / 320);
-  const px = f => Math.max(9, Math.round(f * k));
+  // explainer title: ONE upright full-screen copy, read together with the
+  // phone held normally — then laid flat to play. Neutral ink for the prose,
+  // both pen colours only as decoration. k shrinks on short/narrow screens.
+  const cx = W / 2;
+  const k = Math.min(1, H / 700, W / 380);
+  const px = f => Math.max(10, Math.round(f * k));
+  const NEUTRAL = { ink: '#4a463c', soft: 'rgba(74,70,60,' };
   const troops = [
-    ['dude',   'DUDE 2 — cheap, solid swordsman'],
-    ['mob',    'MOB 3 — three fast imps, melt tanks'],
-    ['archer', 'ARCHER 3 — shoots melee from afar'],
-    ['blot',   'BLOT 5 — slow ink tank, wrecks castles'],
-    ['eraser', 'ERASER 4 — bomb: erases BOTH colours'],
+    ['dude',   0, 'DUDE — 2 ink',   'cheap, solid swordsman — your bread and butter'],
+    ['mob',    1, 'MOB — 3 ink',    'three fast imps · swarm and melt big BLOTs'],
+    ['archer', 0, 'ARCHER — 3 ink', 'shoots from afar · outranges every melee doodle'],
+    ['blot',   1, 'BLOT — 5 ink',   'slow ink tank, wrecks castles — MOBs melt it'],
+    ['eraser', -1, 'ERASER — 4 ink', 'bomb · erases doodles of BOTH colours'],
   ];
-  for (const side of [0, 1]) edgeFrame(side, () => {
-    const T = PL[side], cx = W / 2;
-    let y = H / 2 + px(30);
-    ctx.textBaseline = 'middle';
-    ctx.font = '700 ' + px(36) + 'px Caveat, cursive';
-    ctx.textAlign = 'right'; ctx.fillStyle = PL[0].ink; ctx.fillText('SCRAWL', cx + 2, y);
-    ctx.textAlign = 'left'; ctx.fillStyle = PL[1].ink; ctx.fillText('BRAWL', cx + 8, y);
-    y += px(28);
-    ctx.textAlign = 'center'; ctx.font = px(15) + 'px "Patrick Hand", cursive'; ctx.fillStyle = '#6b6558';
-    ctx.fillText('drag doodles into a lane · smash their castle', cx, y);
-    y += px(32);
-    for (const [kind, txt] of troops) {
-      ctx.save();
-      ctx.translate(cx - px(118), y + px(2));
-      ctx.scale(0.62 * k, 0.62 * k);
-      drawSketch(kind, T, 2, 0, 40 + ORDER.indexOf(kind), false, true);
-      ctx.restore();
-      ctx.textAlign = 'left'; ctx.font = px(14) + 'px "Patrick Hand", cursive'; ctx.fillStyle = '#4a463c';
-      ctx.fillText(txt, cx - px(98), y);
-      y += px(29);
-    }
-    y += px(6);
-    ctx.textAlign = 'center'; ctx.font = px(13) + 'px "Patrick Hand", cursive'; ctx.fillStyle = '#6b6558';
-    ctx.fillText('ink refills itself — every card costs some', cx, y); y += px(19);
-    ctx.fillText('send waves! lone doodles get pencilled by the castle', cx, y); y += px(19);
-    ctx.fillText('150s · last 30s ×2 ink · tie → next castle hit wins', cx, y); y += px(28);
-    if (Math.floor(S.t / 30) % 2) {
-      ctx.fillStyle = '#4a463c'; ctx.font = '600 ' + px(18) + 'px "Patrick Hand", cursive';
-      ctx.fillText('TAP TO SCRIBBLE', cx, y);
-    }
-  });
+  // soft paper wash so the explainer reads cleanly over the field
+  ctx.save();
+  ctx.fillStyle = 'rgba(251,248,238,0.85)';
+  const ww = Math.min(W - 16, px(372)), wh = px(500);
+  rrect(cx - ww / 2, H / 2 - px(4) - wh / 2, ww, wh, 14); ctx.fill();
+  ctx.strokeStyle = 'rgba(139,133,120,0.35)'; ctx.lineWidth = 1.5;
+  ctx.setLineDash([8, 7]); ctx.stroke(); ctx.setLineDash([]);
+  ctx.restore();
+  let y = H / 2 - px(216);
+  ctx.textBaseline = 'middle';
+  ctx.font = '700 ' + px(50) + 'px Caveat, cursive';
+  ctx.textAlign = 'right'; ctx.fillStyle = PL[0].ink; ctx.fillText('SCRAWL', cx + 2, y);
+  ctx.textAlign = 'left'; ctx.fillStyle = PL[1].ink; ctx.fillText('BRAWL', cx + 8, y);
+  y += px(36);
+  ctx.textAlign = 'center'; ctx.font = px(17) + 'px "Patrick Hand", cursive'; ctx.fillStyle = '#6b6558';
+  ctx.fillText('drag doodles into a lane — smash the other castle', cx, y);
+  y += px(44);
+  for (const [kind, col, name, role] of troops) {
+    const T = col < 0 ? NEUTRAL : PL[col];
+    ctx.save();
+    ctx.translate(cx - px(148), y + px(6));
+    ctx.scale(0.95 * k, 0.95 * k);
+    drawSketch(kind, T, 2, 0, 40 + ORDER.indexOf(kind), false, true);
+    ctx.restore();
+    ctx.textAlign = 'left';
+    ctx.font = '700 ' + px(16) + 'px "Patrick Hand", cursive';
+    ctx.fillStyle = col < 0 ? '#4a463c' : PL[col].ink;
+    ctx.fillText(name, cx - px(122), y);
+    ctx.font = px(14) + 'px "Patrick Hand", cursive'; ctx.fillStyle = '#4a463c';
+    ctx.fillText(role, cx - px(122), y + px(18));
+    y += px(45);
+  }
+  y += px(8);
+  ctx.textAlign = 'center'; ctx.font = px(15) + 'px "Patrick Hand", cursive'; ctx.fillStyle = '#6b6558';
+  ctx.fillText('ink refills on its own — every doodle spends some', cx, y); y += px(21);
+  ctx.fillText('send waves! a lone doodle gets pencilled by the castle', cx, y); y += px(21);
+  ctx.fillText('150 second match · the final 30s refills ink ×2', cx, y); y += px(21);
+  ctx.fillText('tied castles → sudden death: next hit wins', cx, y); y += px(34);
+  ctx.font = '700 ' + px(22) + 'px Caveat, cursive'; ctx.fillStyle = '#4a463c';
+  ctx.fillText('now lay the phone flat between you', cx, y); y += px(30);
+  if (Math.floor(S.t / 30) % 2) {
+    ctx.fillStyle = '#4a463c'; ctx.font = '600 ' + px(19) + 'px "Patrick Hand", cursive';
+    ctx.fillText('TAP TO SCRIBBLE', cx, y);
+  }
 }
 function drawOver() {
   const T = PL[S.winner];

@@ -30,9 +30,10 @@ hands, counter-pick their pushes.
 ## Tech
 
 Pure static site, no engine: fixed-timestep canvas sim, all tuning constants
-at the top of `game.js`. Both halves of the UI are drawn twice/rotated so each
-player reads their own edge upright. Web-audio foley is pencil-scratch noise,
-not chiptune. Wins tally in localStorage.
+at the top of `game.js`. In-game UI is drawn twice/rotated so each player
+reads their own edge upright; the title explainer is a single upright screen
+both players read together before laying the phone flat. Web-audio foley is
+pencil-scratch noise, not chiptune. Wins tally in localStorage.
 
 ## Test
 
