@@ -231,5 +231,53 @@ console.log('13) AI mode init: screens render, AI acts through normal deploy rul
   g.setAI(false);
 }
 
+console.log('14) fixed-aspect playfield: phones untouched, iPad clamps to 9:16');
+{
+  const setView = (w, h) => { global.window.innerWidth = w; global.window.innerHeight = h; g.resize(); };
+  for (const [w, h] of [[390, 844], [360, 800], [430, 932], [375, 667]]) {
+    setView(w, h);
+    const G = g.geom();
+    ok(G.PF.x === 0 && G.PF.y === 0 && G.W === w && G.H === h && G.UI === 1,
+      `phone ${w}x${h}: playfield = full viewport, UI scale 1`,
+      `PF=${G.PF.x},${G.PF.y} ${G.W}x${G.H} UI=${G.UI}`);
+  }
+  for (const [w, h] of [[768, 1024], [820, 1180], [834, 1112], [1024, 1366]]) {
+    setView(w, h);
+    const G = g.geom();
+    ok(Math.abs(G.W / G.H - 0.5625) < 0.002, `iPad ${w}x${h}: playfield aspect clamps to 9:16`, 'aspect ' + (G.W / G.H).toFixed(4));
+    ok(G.PF.x > 0 && Math.abs((w - G.W) / 2 - G.PF.x) <= 1 && G.PF.y === 0,
+      `iPad ${w}x${h}: playfield centered, margins become frame`, `PF.x=${G.PF.x}`);
+    ok(Math.abs(G.laneX[1] - G.laneX[0] - G.laneW) < 1e-9 && Math.abs(G.laneX[2] - G.laneX[1] - G.laneW) < 1e-9
+      && Math.abs(G.laneW * 3 - (G.W - 20)) < 1e-9,
+      `iPad ${w}x${h}: three equal lanes derived from the playfield`, 'laneW ' + G.laneW.toFixed(1));
+    ok(G.UI > 1 && G.UI <= 1.25, `iPad ${w}x${h}: UI scales up modestly`, 'UI ' + G.UI.toFixed(2));
+  }
+  setView(768, 1024);
+  try {
+    S.screen = 'title'; g.render();
+    g.play(); S.ink = [99, 99];
+    g.deploy(0, 'mob', 0, 0, 0); g.deploy(1, 'archer', 2, 0, 0); g.deploy(0, 'eraser', 1, 288, 500);
+    run(60); g.render();
+    S.screen = 'countdown'; S.count = 1; g.render();
+    S.screen = 'over'; S.winner = 0; g.render();
+    ok(true, 'iPad render ran without throwing in title/play/countdown/over');
+  } catch (err) {
+    ok(false, 'iPad render threw', err.stack.split('\n')[0] + ' @ ' + err.stack.split('\n')[1]);
+  }
+  const rects = [...g.cardRects(0), ...g.cardRects(1)];
+  const Gp = g.geom();
+  ok(rects.every(r => r.x >= 0 && r.y >= 0 && r.x + r.w <= Gp.W && r.y + r.h <= Gp.H),
+    'card touch rects sit inside the playfield rect on both edges');
+  g.setAI(true);
+  g.play();
+  for (let i = 0; i < 60 * 12 && S.screen === 'play'; i++) g.step();
+  ok(S.deployCount[1] > 0, '?ai=1 opponent still deploys at iPad size', 'deploys ' + S.deployCount[1]);
+  g.setAI(false);
+  setView(390, 844);
+  const G0 = g.geom();
+  ok(G0.PF.x === 0 && G0.PF.y === 0 && G0.W === 390 && G0.H === 844 && G0.UI === 1,
+    'back on a phone: geometry pixel-identical again');
+}
+
 console.log('\n' + pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

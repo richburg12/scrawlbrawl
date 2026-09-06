@@ -1,0 +1,14 @@
+{
+  "name": "SCRAWLBRAWL",
+  "short_name": "SCRAWL",
+  "description": "Doodle lane battler for two players face to face — blue pen vs red pen.",
+  "start_url": ".",
+  "display": "fullscreen",
+  "orientation": "portrait",
+  "background_color": "#fbf8ee",
+  "theme_color": "#fbf8ee",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

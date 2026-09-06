@@ -43,7 +43,13 @@ const PL = [
 const PAPER = '#fbf8ee', PENCIL = '#8b8578';
 
 // ---------- state ----------
-let W = 0, H = 0, dpr = 1, SC = 1, bg = null, uid = 1;
+// W/H are the PLAYFIELD (notebook page) dimensions — every bit of gameplay
+// geometry derives from them. VW/VH are the raw viewport; PF is where the
+// page sits inside it. On phones they coincide; on squarer screens (iPad)
+// the page keeps a fixed aspect and the surplus becomes wooden desk.
+let W = 0, H = 0, VW = 0, VH = 0, dpr = 1, SC = 1, UI = 1, bg = null, uid = 1;
+const PF = { x: 0, y: 0, w: 0, h: 0 };
+const ASPECT_MIN = 0.40, ASPECT_MAX = 0.5625;   // real phones run ~0.44–0.52 (SE: 0.562) — untouched inside this band
 const S = {
   screen: 'title',            // title | countdown | play | over
   t: 0, count: 0, countT: 0, shake: 0, winner: -1,
@@ -60,27 +66,101 @@ const mdir = side => side === 0 ? -1 : 1;              // march direction in y
 const laneW = () => (W - 20) / 3;
 const laneX = i => 10 + laneW() * (i + 0.5);
 const laneOf = x => Math.max(0, Math.min(2, Math.floor((x - 10) / laneW())));
-const edgeDepth = () => CARD_M + CARD_H + 6 + PIP_H + 6;
+const edgeDepth = () => (CARD_M + CARD_H + 6 + PIP_H + 6) * UI;
 const fortY = side => side === 0 ? H - edgeDepth() - 22 : edgeDepth() + 22;
 const spawnY = side => fortY(side) + mdir(side) * 28;
 const fieldBox = () => ({ x0: 14, x1: W - 14, y0: fortY(1) + 26, y1: fortY(0) - 26 });
 
 function resize() {
   dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-  W = window.innerWidth; H = window.innerHeight;
-  canvas.width = W * dpr; canvas.height = H * dpr;
-  canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+  VW = window.innerWidth; VH = window.innerHeight;
+  canvas.width = VW * dpr; canvas.height = VH * dpr;
+  canvas.style.width = VW + 'px'; canvas.style.height = VH + 'px';
+  const a = VW / VH;
+  W = a > ASPECT_MAX ? Math.round(VH * ASPECT_MAX) : VW;
+  H = a < ASPECT_MIN ? Math.round(VW / ASPECT_MIN) : VH;
+  PF.w = W; PF.h = H;
+  PF.x = Math.round((VW - W) / 2); PF.y = Math.round((VH - H) / 2);
   SC = H / 850;
+  UI = Math.min(1.25, Math.max(1, VW / W, VH / H));   // bigger table -> modestly bigger cards/pips/scoreboard
   prerenderBg();
 }
 window.addEventListener('resize', resize);
 
+// wooden desk surface for the margins around the page (iPad and other squarer
+// screens). Prerendered with the paper; invisible on phones where PF fills the
+// viewport. Kept scenery-neutral so neither player gets "the nice side".
+function drawDesk(b) {
+  b.fillStyle = '#a87c50'; b.fillRect(0, 0, VW, VH);
+  const plank = 92;
+  for (let py = 0, i = 0; py < VH; py += plank, i++) {
+    b.fillStyle = (hash(i * 7) > 0.5 ? 'rgba(255,225,180,' : 'rgba(70,40,15,') + (0.04 + hash(i * 3) * 0.05) + ')';
+    b.fillRect(0, py, VW, plank);
+    b.strokeStyle = 'rgba(70,42,18,0.35)'; b.lineWidth = 1;
+    b.beginPath(); b.moveTo(0, py + 0.5); b.lineTo(VW, py + 0.5); b.stroke();
+    b.strokeStyle = 'rgba(80,50,22,0.14)'; b.lineWidth = 1.3;
+    for (let k = 0; k < 3; k++) {                    // wavy grain lines
+      const gy = py + plank * (0.2 + k * 0.28) + jit(i * 13 + k) * 6;
+      b.beginPath();
+      for (let x = 0; x <= VW; x += 24) b.lineTo(x, gy + Math.sin(x * 0.011 + i * 2 + k * 4) * 2.6 + jit(i + k * 9 + x) * 0.7);
+      b.stroke();
+    }
+    if (hash(i * 31) > 0.6) {                        // the occasional knot
+      const kx = VW * hash(i * 17), ky = py + plank * (0.3 + hash(i * 23) * 0.4);
+      b.strokeStyle = 'rgba(70,42,18,0.26)'; b.lineWidth = 1.5;
+      for (const [rx, ry] of [[7, 4], [3.5, 2]]) { b.beginPath(); b.ellipse(kx, ky, rx, ry, 0.3, 0, 7); b.stroke(); }
+    }
+  }
+  const v = b.createRadialGradient(VW / 2, VH / 2, Math.min(VW, VH) * 0.45, VW / 2, VH / 2, Math.max(VW, VH) * 0.78);
+  v.addColorStop(0, 'rgba(30,18,6,0)'); v.addColorStop(1, 'rgba(30,18,6,0.34)');
+  b.fillStyle = v; b.fillRect(0, 0, VW, VH);
+  if (PF.x >= 48) {                                  // desk clutter, only with real side margins
+    // coffee ring straight on the wood, upper right
+    b.strokeStyle = 'rgba(70,40,15,0.32)'; b.lineWidth = 6;
+    b.beginPath(); b.arc(VW - PF.x / 2, VH * 0.26, Math.min(34, PF.x * 0.34), 0, 7); b.stroke();
+    b.strokeStyle = 'rgba(70,40,15,0.18)'; b.lineWidth = 2.5;
+    b.beginPath(); b.arc(VW - PF.x / 2 + 4, VH * 0.26 - 3, Math.min(34, PF.x * 0.34) + 6, 0, 7); b.stroke();
+    // pencil lying along the left margin
+    b.save();
+    b.translate(PF.x / 2, VH * 0.6); b.rotate(0.05);
+    const len = Math.min(300, VH * 0.34), w = 7, top = -len / 2;
+    b.fillStyle = 'rgba(40,24,8,0.25)'; b.fillRect(-w / 2 + 3, top + 4, w, len);           // shadow
+    b.fillStyle = '#efa0b4'; b.fillRect(-w / 2, top, w, len * 0.06);                        // eraser
+    b.fillStyle = '#b9b4ac'; b.fillRect(-w / 2, top + len * 0.06, w, len * 0.035);          // ferrule
+    b.fillStyle = '#e8a33c'; b.fillRect(-w / 2, top + len * 0.095, w, len * 0.775);         // body
+    b.fillStyle = 'rgba(120,70,10,0.3)'; b.fillRect(-w / 2, top + len * 0.095, w * 0.3, len * 0.775);
+    b.fillStyle = '#d9bd90';                                                                // whittled tip
+    b.beginPath(); b.moveTo(-w / 2, top + len * 0.87); b.lineTo(w / 2, top + len * 0.87); b.lineTo(0, top + len * 0.97); b.closePath(); b.fill();
+    b.fillStyle = '#4a463c';
+    b.beginPath(); b.moveTo(-w * 0.18, top + len * 0.945); b.lineTo(w * 0.18, top + len * 0.945); b.lineTo(0, top + len * 0.985); b.closePath(); b.fill();
+    b.restore();
+    // pink eraser block, lower right
+    b.save();
+    b.translate(VW - PF.x / 2, VH * 0.74); b.rotate(-0.35);
+    b.fillStyle = 'rgba(40,24,8,0.22)'; b.fillRect(-13, -6, 32, 20);
+    b.fillStyle = '#e88ca4'; b.fillRect(-16, -10, 32, 20);
+    b.fillStyle = 'rgba(255,255,255,0.25)'; b.fillRect(-16, -10, 32, 6);
+    b.fillStyle = 'rgba(120,40,60,0.3)'; b.fillRect(-16, 6, 32, 4);
+    b.restore();
+  }
+}
+
 // pre-rendered notebook paper (rotationally symmetric so neither player gets "the nice side")
 function prerenderBg() {
   bg = document.createElement('canvas');
-  bg.width = W * dpr; bg.height = H * dpr;
+  bg.width = VW * dpr; bg.height = VH * dpr;
   const b = bg.getContext('2d');
   b.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const framed = PF.x > 0 || PF.y > 0;
+  if (framed) drawDesk(b);
+  b.save();
+  b.translate(PF.x, PF.y);
+  if (framed) {                                      // page drop shadow on the desk
+    b.save();
+    b.shadowColor = 'rgba(50,30,10,0.5)'; b.shadowBlur = 16; b.shadowOffsetY = 5;
+    b.fillStyle = PAPER; b.fillRect(0, 0, W, H);
+    b.restore();
+  }
   b.fillStyle = PAPER; b.fillRect(0, 0, W, H);
   // faint page shading
   const g = b.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.3, W / 2, H / 2, Math.max(W, H) * 0.75);
@@ -122,6 +202,7 @@ function prerenderBg() {
     b.restore();
   };
   doodle(W - 15, H * 0.42, false); doodle(15, H * 0.58, true);
+  b.restore();
 }
 
 // ---------- flow ----------
@@ -230,10 +311,10 @@ function aiStep() {
 
 // ---------- input ----------
 function cardRects(side) {
-  const cw = Math.min(64, (W - 24) / 5 - 8), gap = 8;
+  const cw = Math.min(64 * UI, (W - 24) / 5 - 8), gap = 8 * UI, ch = CARD_H * UI;
   const total = 5 * cw + 4 * gap, x0 = (W - total) / 2;
   return ORDER.map((kind, i) => {
-    let r = { kind, x: x0 + i * (cw + gap), y: H - CARD_M - CARD_H, w: cw, h: CARD_H };
+    let r = { kind, x: x0 + i * (cw + gap), y: H - CARD_M * UI - ch, w: cw, h: ch };
     if (side === 1) r = { kind, x: W - r.x - r.w, y: H - r.y - r.h, w: r.w, h: r.h };
     return r;
   });
@@ -242,11 +323,12 @@ const drags = new Map();     // pointerId -> {side, kind, x, y}
 canvas.addEventListener('pointerdown', e => {
   unlock();
   if (S.screen === 'title' || S.screen === 'over') { startMatch(); return; }
+  const px = e.clientX - PF.x, py = e.clientY - PF.y;   // viewport -> playfield coords
   for (const side of [0, 1]) {
     for (const r of cardRects(side)) {
-      if (e.clientX > r.x && e.clientX < r.x + r.w && e.clientY > r.y && e.clientY < r.y + r.h) {
+      if (px > r.x && px < r.x + r.w && py > r.y && py < r.y + r.h) {
         if (S.ink[side] < KINDS[r.kind].cost) { S.deny[side] = 20; sfx('deny'); return; }
-        drags.set(e.pointerId, { side, kind: r.kind, x: e.clientX, y: e.clientY });
+        drags.set(e.pointerId, { side, kind: r.kind, x: px, y: py });
         sfx('pick');
         return;
       }
@@ -256,7 +338,7 @@ canvas.addEventListener('pointerdown', e => {
 });
 canvas.addEventListener('pointermove', e => {
   const d = drags.get(e.pointerId);
-  if (d) { d.x = e.clientX; d.y = e.clientY; }
+  if (d) { d.x = e.clientX - PF.x; d.y = e.clientY - PF.y; }
   e.preventDefault();
 });
 function endTouch(e) {
@@ -642,7 +724,7 @@ function drawScoreboard() {
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   for (const side of [0, 1]) {
     const f = Math.max(0, S.fortHp[side] / FORT_HP);
-    ctx.save(); ctx.translate(W / 2 + (side === 0 ? -84 : 84), H / 2);
+    ctx.save(); ctx.translate(W / 2 + (side === 0 ? -84 : 84) * UI, H / 2); ctx.scale(UI, UI);
     ctx.strokeStyle = PL[side].ink; ctx.lineWidth = 1.6;
     rrect(-36, -5, 72, 10, 4); ctx.stroke();
     ctx.fillStyle = PL[side].soft + '0.85)';
@@ -654,6 +736,7 @@ function drawScoreboard() {
     ctx.restore();
   }
   bothWays(() => {
+    ctx.scale(UI, UI);
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     ctx.fillStyle = S.sudden ? '#c02020' : '#4a463c';
     ctx.font = '600 17px "Patrick Hand", cursive';
@@ -666,60 +749,61 @@ function drawScoreboard() {
         ctx.fillText('×2 ink', 0, 12);
       }
     }
-  }, 16);
+  }, 16 * UI);
 }
 
 function drawCards() {
   for (const side of [0, 1]) {
     edgeFrame(side, () => {
-      const cw = Math.min(64, (W - 24) / 5 - 8), gap = 8;
+      const cw = Math.min(64 * UI, (W - 24) / 5 - 8), gap = 8 * UI, ch = CARD_H * UI;
       const total = 5 * cw + 4 * gap, x0 = (W - total) / 2;
       const T = PL[side];
+      const fpx = f => Math.round(f * UI);
       ORDER.forEach((kind, i) => {
         const K = KINDS[kind];
-        const x = x0 + i * (cw + gap), y = H - CARD_M - CARD_H;
+        const x = x0 + i * (cw + gap), y = H - CARD_M * UI - ch;
         const afford = S.ink[side] >= K.cost;
         ctx.save();
         if (!afford) ctx.globalAlpha = 0.42;
         ctx.fillStyle = '#fffdf6';
-        ctx.strokeStyle = afford ? T.ink : PENCIL; ctx.lineWidth = 2;
-        rrect(x, y, cw, CARD_H, 9); ctx.fill(); ctx.stroke();
+        ctx.strokeStyle = afford ? T.ink : PENCIL; ctx.lineWidth = 2 * UI;
+        rrect(x, y, cw, ch, 9 * UI); ctx.fill(); ctx.stroke();
         ctx.save();
-        ctx.translate(x + cw / 2, y + 30);
+        ctx.translate(x + cw / 2, y + 30 * UI); ctx.scale(UI, UI);
         drawSketch(kind, afford ? T : { ink: PENCIL, soft: 'rgba(139,133,120,' }, 0, 0, side * 50 + i, false, true);
         ctx.restore();
         ctx.fillStyle = afford ? '#4a463c' : PENCIL;
-        ctx.font = '12px "Patrick Hand", cursive';
+        ctx.font = fpx(12) + 'px "Patrick Hand", cursive';
         ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-        ctx.fillText(K.label, x + cw / 2, y + CARD_H - 12);
+        ctx.fillText(K.label, x + cw / 2, y + ch - 12 * UI);
         // ink cost blob
         ctx.fillStyle = afford ? T.ink : PENCIL;
-        ctx.beginPath(); ctx.arc(x + cw - 10, y + 10, 8, 0, 7); ctx.fill();
-        ctx.fillStyle = '#fff'; ctx.font = '600 12px "Patrick Hand", cursive';
-        ctx.fillText(K.cost, x + cw - 10, y + 10.5);
+        ctx.beginPath(); ctx.arc(x + cw - 10 * UI, y + 10 * UI, 8 * UI, 0, 7); ctx.fill();
+        ctx.fillStyle = '#fff'; ctx.font = '600 ' + fpx(12) + 'px "Patrick Hand", cursive';
+        ctx.fillText(K.cost, x + cw - 10 * UI, y + 10.5 * UI);
         ctx.restore();
       });
       // ink pips
-      const py = H - CARD_M - CARD_H - 6 - PIP_H / 2;
+      const py = H - (CARD_M + CARD_H + 6 + PIP_H / 2) * UI;
       const deny = S.deny[side] > 0 && Math.floor(S.t / 3) % 2;
       for (let i = 0; i < INK_MAX; i++) {
-        const px = x0 + 8 + i * 15;
+        const px = x0 + (8 + i * 15) * UI;
         ctx.strokeStyle = deny ? '#c02020' : T.soft + '0.55)';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath(); ctx.arc(px, py, 4.6, 0, 7); ctx.stroke();
-        if (i < S.ink[side]) { ctx.fillStyle = T.ink; ctx.beginPath(); ctx.arc(px, py, 3.1, 0, 7); ctx.fill(); }
+        ctx.lineWidth = 1.5 * UI;
+        ctx.beginPath(); ctx.arc(px, py, 4.6 * UI, 0, 7); ctx.stroke();
+        if (i < S.ink[side]) { ctx.fillStyle = T.ink; ctx.beginPath(); ctx.arc(px, py, 3.1 * UI, 0, 7); ctx.fill(); }
       }
       ctx.fillStyle = 'rgba(74,70,60,0.65)';
-      ctx.font = '13px "Patrick Hand", cursive'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+      ctx.font = fpx(13) + 'px "Patrick Hand", cursive'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
       ctx.fillText('W:' + S.wins[side], x0 + total - 4, py);
       // first-match nudge
       if (S.deployCount[side] === 0 && !(aiOn && side === AI_SIDE) && (S.screen === 'play' || S.screen === 'countdown') && Math.floor(S.t / 40) % 2) {
-        ctx.fillStyle = T.ink; ctx.font = '15px "Patrick Hand", cursive'; ctx.textAlign = 'center';
+        ctx.fillStyle = T.ink; ctx.font = fpx(15) + 'px "Patrick Hand", cursive'; ctx.textAlign = 'center';
         ctx.fillText('↑ drag a doodle into a lane! ↑', W / 2, y0Hint());
       }
     });
   }
-  function y0Hint() { return H - edgeDepth() - 14; }
+  function y0Hint() { return H - edgeDepth() - 14 * UI; }
 }
 
 function drawDrags() {
@@ -759,8 +843,10 @@ function render() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   let shx = 0, shy = 0;
   if (S.shake > 0) { S.shake *= 0.88; shx = (Math.random() - 0.5) * S.shake; shy = (Math.random() - 0.5) * S.shake; if (S.shake < 0.3) S.shake = 0; }
-  ctx.drawImage(bg, 0, 0, W, H);
+  ctx.drawImage(bg, 0, 0, VW, VH);
   ctx.save();
+  ctx.translate(PF.x, PF.y);                          // world layer lives in playfield coords
+  if (PF.x > 0 || PF.y > 0) { ctx.beginPath(); ctx.rect(-8, -8, W + 16, H + 16); ctx.clip(); }
   ctx.translate(shx, shy);
 
   // eraser smudge decals
@@ -853,6 +939,8 @@ function render() {
   }
   ctx.globalAlpha = 1;
   ctx.restore();
+  ctx.save();
+  ctx.translate(PF.x, PF.y);                          // UI layer: playfield coords, no shake
 
   if (S.screen === 'play' || S.screen === 'countdown') {
     drawScoreboard();
@@ -883,6 +971,7 @@ function render() {
   }
   if (S.screen === 'title') drawTitle();
   if (S.screen === 'over') drawOver();
+  ctx.restore();
 }
 
 function drawTitle() {
@@ -1029,7 +1118,9 @@ requestAnimationFrame(tick);
 
 // test hooks
 window.__g = {
-  S, step, render, startMatch, deploy,
+  S, step, render, startMatch, deploy, resize,
+  geom: () => ({ W, H, VW, VH, UI, SC, PF: { ...PF }, laneW: laneW(), laneX: [laneX(0), laneX(1), laneX(2)], fortY: [fortY(0), fortY(1)], edgeDepth: edgeDepth() }),
+  cardRects,
   play() { startMatch(); S.screen = 'play'; },
   setAI(on) { aiOn = !!on; ai.cool = 60; ai.plan = null; },
   setInk(side, v) { S.ink[side] = v; },
